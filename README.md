@@ -67,7 +67,7 @@ python scripts/run_listings.py ch04 ch05  # selected chapters
 | 6. Creative Image and Video Generation | [ch06](ch06) |
 | 7. Personalization with LLMs | [ch07](ch07) |
 | 8. Cost, Latency, and Multi-Tenant Architecture | [ch08](ch08) |
-| 9. Marketing Agents and Copilots | coming soon |
+| 9. Marketing Agents and Copilots | [ch09](ch09) |
 | 10. Safety, Governance, and Regulatory Compliance | coming soon |
 | 11. Evaluation and Business Impact | coming soon |
 <!-- chapters:end -->
