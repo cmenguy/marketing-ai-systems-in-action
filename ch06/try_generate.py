@@ -37,6 +37,11 @@ os.makedirs(OUT_DIR, exist_ok=True)
 LOGO = os.path.join(ASSET_DIR, "northpeak_logo.png")
 OUT = os.path.join(OUT_DIR, "try_output.png")
 FONT = "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+# Tried in order; which ones exist depends on the account, so a model that is
+# missing is skipped quietly. Set OPENAI_IMAGE_MODEL to try your own first.
+MODELS = ["gpt-image-1.5", "gpt-image-2", "chatgpt-image-latest", "gpt-image-1"]
+if os.environ.get("OPENAI_IMAGE_MODEL"):
+    MODELS.insert(0, os.environ["OPENAI_IMAGE_MODEL"])
 
 DEFAULT_PROMPT = (
     "Photographic hero image for a premium outdoor apparel brand: a matte "
@@ -52,20 +57,22 @@ def generate_scene(prompt, size="1024x1536"):
     from openai import OpenAI
 
     client = OpenAI()
-    last = None
-    for model in ("gpt-image-1", "chatgpt-image-latest"):
+    errors = []
+    for model in MODELS:
         try:
             resp = client.images.generate(model=model, prompt=prompt, size=size)
-            item = resp.data[0]
-            if getattr(item, "b64_json", None):
-                raw = base64.b64decode(item.b64_json)
-            else:
-                raw = urllib.request.urlopen(item.url).read()
-            return np.array(Image.open(io.BytesIO(raw)).convert("RGB"))
         except Exception as e:  # noqa: BLE001
-            print(f"  {model} unavailable: {e}")
-            last = e
-    raise SystemExit(f"image generation failed: {last}")
+            errors.append(f"  {model}: {e}")   # not on this account; try the next
+            continue
+        item = resp.data[0]
+        if getattr(item, "b64_json", None):
+            raw = base64.b64decode(item.b64_json)
+        else:
+            raw = urllib.request.urlopen(item.url).read()
+        print(f"  generated with {model}")
+        return np.array(Image.open(io.BytesIO(raw)).convert("RGB"))
+    raise SystemExit("image generation failed on every model:\n"
+                     + "\n".join(errors))
 
 
 def compose(scene, headline="Members get first access", cta="Shop now"):

@@ -72,6 +72,9 @@ to `output/`.
 - `try_generate.py` — generates a scene with a hosted image model (OpenAI, text-only
   `images.generate`), then composites the real logo + headline + CTA (assembly) and
   runs the color check from `C07`. `--hero PATH` skips the API to try compositing.
+  It tries a short list of image models in order and uses the first one your
+  account has, so a model you lack is skipped; set `OPENAI_IMAGE_MODEL` to put
+  your own first.
 - `try_generate_grounded.py` — the full listing 6.2 request against OpenAI's
   image-INPUT endpoint (`images.edit`), so the product/style reference images
   actually reach the model, with each image's role named in the prompt. `--dry`
