@@ -37,10 +37,10 @@ SEGMENTS = {
 class GenerationSpec:
     brief: str                 # the approved campaign brief
     segment: str               # "loyalty" | "lapsed_12mo"
-    channel: str               # keys chapter 3's CHANNELS registry
+    channel: str               # key into the CHANNELS registry
     campaign_code: str         # ties the asset to its campaign
-    facts: list[Citation]      # chapter 4's grounded, cited facts
-    prompt_fingerprint: str    # chapter 3's versioned prompt id
+    facts: list[Citation]      # grounded facts with citations
+    prompt_fingerprint: str    # versioned prompt id
 
     def audience_note(self) -> str:
         return SEGMENTS[self.segment]
