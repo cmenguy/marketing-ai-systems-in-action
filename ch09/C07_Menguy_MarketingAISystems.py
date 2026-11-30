@@ -1,122 +1,161 @@
-"""Listing 9.7 - Delegating to specialist agents under an effect ceiling.
+"""Listing 9.7 - Ports the agent's tools call, and adapters that implement them.
 
-An orchestrator agent splits the Cascade push across specialists: an audience
-agent and a creative agent the brand runs itself, and a media-planning agent run
-by the brand's agency on the agency's own infrastructure. Each specialist
-publishes an agent card (name, skills, endpoint), the shape agent-to-agent
-protocols such as A2A standardize, and work moves between them as tasks with a
-lifecycle (submitted, working, input-required, completed, failed, canceled).
+The agent's tools never call a vendor SDK directly. They call a port: a small
+interface named for the job (audiences, sends, ad campaigns), not for the vendor.
+Each vendor gets an adapter that implements the port, and the adapter is the only
+code that knows the vendor's API, its field names, and its quirks. Swapping an
+email platform or adding a second CDP is a new adapter; the tools, the plan, and
+the gates do not change.
 
-Two rules keep delegation safe. Every delegation carries a ceiling on the effect
-the delegate may plan for, and a remote agent run by another party gets DRAFT at
-most: it proposes, and the brand's own agent acts. And nothing a delegate
-returns is trusted as done: its result is a proposed sub-plan that goes through
-the orchestrator's own validation, with the ceiling and budget slice checked
-on every task, before it merges into the parent plan.
-
-`send` is injected (in production, the A2A client or your own transport), so
-this file runs with no network and no key.
+Two properties every port carries: an idempotency key on each mutating call, so
+a retried request does not act twice, and an explicit undo where the platform
+allows one, which rollback reads later. The in-memory adapters below are the
+runnable stand-ins the other listings use.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
-from C01_Menguy_MarketingAISystems import (Effect, ToolRegistry,
-                                           cascade_tools)
-
-TERMINAL = {"completed", "failed", "canceled", "rejected"}
+import itertools
+from typing import Protocol
 
 
-@dataclass(frozen=True)
-class AgentCard:
-    name: str
-    skills: tuple[str, ...]
-    url: str
-    remote: bool                  # run by another party?
+class CDPPort(Protocol):
+    def describe(self) -> dict: ...
+    def create_audience(self, name, query, idem_key) -> str: ...
+    def audience_size(self, audience_id) -> int: ...
+    def delete_audience(self, audience_id) -> bool: ...
 
 
-@dataclass(frozen=True)
-class Delegation:
-    task_id: str
-    skill: str
-    brief: dict
-    max_effect: Effect            # highest effect the delegate may plan
-    budget_usd: float = 0.0
+class ExecutionPort(Protocol):
+    def schedule_send(self, audience_id, asset_id, send_at,
+                      idem_key) -> str: ...
+    def cancel_send(self, send_id) -> bool: ...   # False once sent
 
 
-@dataclass
-class TaskResult:                 # what comes back over the wire
-    task_id: str
-    state: str                    # submitted | working | input-required | ...
-    question: str = ""
-    plan: list = field(default_factory=list)   # proposed tasks
+class AdsPort(Protocol):
+    def create_campaign(self, audience_id, creative_ids, budget_usd,
+                        daily_cap_usd, idem_key) -> str: ...  # paused
+    def set_status(self, campaign_id, status) -> bool: ...
+    def spend_to_date(self, campaign_id) -> float: ...
 
 
-def delegate(d, card, send):
-    if d.skill not in card.skills:
-        raise ValueError(f"{card.name} does not offer {d.skill}")
-    if card.remote and d.max_effect > Effect.DRAFT:
-        raise PermissionError(
-            "a remote agent proposes; it does not act")
-    return send(card.url, d)
+class _Idempotent:
+    """Shared by the stand-in adapters: a repeated key returns the first id."""
+
+    def __init__(self, prefix):
+        self._seen, self._ids = {}, itertools.count(1)
+        self._prefix = prefix
+
+    def _once(self, key):
+        if key not in self._seen:
+            self._seen[key] = f"{self._prefix}-{next(self._ids):03d}"
+            return self._seen[key], True
+        return self._seen[key], False
 
 
-def accept(result, d, registry):
-    if result.state == "input-required":
-        return "ask", [result.question]
-    if result.state != "completed":
-        return "failed", [result.state]
-    problems = []
-    for t in result.plan:
-        effect = registry.tools[t["tool"]].effect
-        if effect > d.max_effect:
-            problems.append(f"{t['tool']} is {effect.name}, ceiling "
-                            f"{d.max_effect.name}")
-    spend = sum(t.get("args", {}).get("budget_usd", 0) for t in result.plan)
-    if spend > d.budget_usd:
-        problems.append(f"plans ${spend:,.0f} of ${d.budget_usd:,.0f}")
-    return ("merge", result.plan) if not problems else ("reject", problems)
+class InMemoryCDP(_Idempotent):
+    def __init__(self, sizes=None):
+        super().__init__("aud")
+        self.audiences, self._sizes = {}, sizes or {}
+
+    def describe(self):
+        return {"vendor": "in-memory", "entities": ["profile"]}
+
+    def create_audience(self, name, query, idem_key):
+        aid, new = self._once(idem_key)
+        if new:
+            self.audiences[aid] = {"name": name, "query": query}
+        return aid
+
+    def audience_size(self, audience_id):
+        q = self.audiences[audience_id]["query"]
+        return self._sizes.get(audience_id, q.get("limit", 0))
+
+    def delete_audience(self, audience_id):
+        return self.audiences.pop(audience_id, None) is not None
 
 
-AUDIENCE = AgentCard("audience-agent", ("audience-build",),
-                     "internal://agents/audience", remote=False)
-CREATIVE = AgentCard("creative-agent", ("asset-order",),
-                     "internal://agents/creative", remote=False)
-MEDIA = AgentCard("agency-media-agent", ("media-plan",),
-                  "https://agency.example/a2a", remote=True)
+class InMemoryExecution(_Idempotent):
+    def __init__(self):
+        super().__init__("send")
+        self.sends = {}
+
+    def schedule_send(self, audience_id, asset_id, send_at, idem_key):
+        sid, new = self._once(idem_key)
+        if new:
+            self.sends[sid] = {"audience": audience_id, "asset": asset_id,
+                               "send_at": send_at, "state": "scheduled"}
+        return sid
+
+    def mark_sent(self, send_id):              # the platform's clock fires
+        self.sends[send_id]["state"] = "sent"
+
+    def cancel_send(self, send_id):
+        send = self.sends[send_id]
+        if send["state"] == "sent":
+            return False                       # nothing can unsend it
+        send["state"] = "cancelled"
+        return True
 
 
-def stub_send(url, d):
-    """Stands in for the transport. The agency's agent overreaches: it plans
-    to create and also activate the campaign, and at a higher budget."""
-    if d.skill == "audience-build":
-        return TaskResult(d.task_id, "completed", plan=[
-            {"tool": "discover_data", "args": {}},
-            {"tool": "build_audience", "args": {"top_k": 10_000}}])
-    if d.skill == "media-plan":
-        return TaskResult(d.task_id, "completed", plan=[
-            {"tool": "create_ad_campaign",
-             "args": {"budget_usd": 24_000, "daily_cap_usd": 436}},
-            {"tool": "activate_ad_campaign", "args": {}}])
-    return TaskResult(d.task_id, "input-required",
-                      question="Which placements: feed only, or stories too?")
+class InMemoryAds(_Idempotent):
+    def __init__(self):
+        super().__init__("cmp")
+        self.campaigns = {}
+
+    def create_campaign(self, audience_id, creative_ids, budget_usd,
+                        daily_cap_usd, idem_key):
+        cid, new = self._once(idem_key)
+        if new:
+            self.campaigns[cid] = {"audience": audience_id,
+                                   "creatives": list(creative_ids),
+                                   "budget": budget_usd,
+                                   "daily_cap": daily_cap_usd,
+                                   "status": "paused", "spent": 0.0}
+        return cid
+
+    def set_status(self, campaign_id, status):
+        self.campaigns[campaign_id]["status"] = status
+        return True
+
+    def spend_to_date(self, campaign_id):
+        return self.campaigns[campaign_id]["spent"]
+
+
+class VendorEmailAdapter:
+    """Shape of a real adapter: translate the port call into the vendor's
+    request and map its response back. Illustrative; `client` is whatever HTTP
+    or SDK client the vendor ships, and the endpoint names are placeholders."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def schedule_send(self, audience_id, asset_id, send_at, idem_key):
+        headers = {"Idempotency-Key": idem_key}
+        resp = self.client.post(
+            "/campaigns/schedule",
+            json={"segment_id": audience_id, "template_id": asset_id,
+                  "send_at": send_at},
+            headers=headers)
+        return resp["schedule_id"]
+
+    def cancel_send(self, send_id):
+        resp = self.client.post(f"/campaigns/schedule/{send_id}/cancel")
+        return resp.get("cancelled", False)
 
 
 if __name__ == "__main__":
-    registry = ToolRegistry(cascade_tools(), set())
-    jobs = [
-        (Delegation("d1", "audience-build", {"top_k": 10_000}, Effect.WRITE),
-         AUDIENCE),
-        (Delegation("d2", "asset-order", {"channels": ["email", "instagram"]},
-                    Effect.DRAFT), CREATIVE),
-        (Delegation("d3", "media-plan", {"channel": "paid social"},
-                    Effect.DRAFT, budget_usd=20_000), MEDIA),
-    ]
-    for d, card in jobs:
-        verdict, detail = accept(delegate(d, card, stub_send), d, registry)
-        print(f"{card.name:20} -> {verdict}: {detail}")
-    try:
-        delegate(Delegation("d4", "media-plan", {}, Effect.SPEND, 20_000),
-                 MEDIA, stub_send)
-    except PermissionError as err:
-        print("granting SPEND to the agency's agent:", err)
+    cdp, esp, ads = InMemoryCDP(), InMemoryExecution(), InMemoryAds()
+    aud = cdp.create_audience("cascade-spring-top10k",
+                              {"rank_by": "outerwear_propensity_v3",
+                               "limit": 10_000}, idem_key="k1")
+    again = cdp.create_audience("cascade-spring-top10k", {}, idem_key="k1")
+    print("same key, same audience:", aud == again, aud)
+    send = esp.schedule_send(aud, "cascade-email-loyalty", "2026-04-07T10:00",
+                             idem_key="k2")
+    print("cancel before the send:", esp.cancel_send(send))
+    send2 = esp.schedule_send(aud, "cascade-email-lapsed", "2026-04-07T10:00",
+                              idem_key="k3")
+    esp.mark_sent(send2)
+    print("cancel after the send:", esp.cancel_send(send2))
+    cmp_id = ads.create_campaign(aud, ["feed-4x5"], 20_000, 364, "k4")
+    print("ad campaign created as:", ads.campaigns[cmp_id]["status"])

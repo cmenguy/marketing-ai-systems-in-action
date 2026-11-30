@@ -9,6 +9,7 @@ openai>=2.31                    # ch06
 peft>=0.18                      # ch02
 pillow>=12.2                    # ch06
 sentence-transformers>=5.2      # ch02, ch04
+scikit-learn>=1.8.0             # ch09
 torch>=2.6                      # ch02
 transformers>=4.57              # ch02
 trl>=0.29                       # ch02

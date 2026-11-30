@@ -1,71 +1,100 @@
-"""Listing 9.9 - The publish step: approvals, channel format, send window, once.
+"""Listing 9.9 - The audience plan: typed, validated against the ask, then compiled.
 
-Scheduling is the step where the campaign leaves the building, so it re-checks
-what it can check cheaply before it calls the execution platform, whatever the
-plan and earlier steps said: every required approval has cleared, the asset still
-fits its channel's ceiling, and the send time falls inside the brand's allowed
-window in the recipient's market. Then it schedules through the port with the
-step's idempotency key, so a retry cannot double-send.
+The planner turns "the 10,000 customers most likely to buy the Cascade" into an
+`AudiencePlan`: which score ranks the population, how many to take, for which
+purpose (which decides the consent filter), what to exclude, and, when the score
+is not a direct measure of the ask, what it stands in for. `validate_audience`
+holds the plan to the marketer's request and to the catalog: the score must
+exist and be fresh, a proxy must be declared so a human can see the
+substitution, the size must match the ask, and sampling is refused unless the
+ask allowed it. Only a plan with no problems compiles into the query the CDP
+port runs.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date
 
-from C08_Menguy_MarketingAISystems import InMemoryExecution
+from C08_Menguy_MarketingAISystems import NORTHPEAK_CATALOG
 
-CHANNEL_CEILING = {"email": 900, "sms": 160, "instagram": 2200}
-SEND_WINDOW = (time(8, 0), time(20, 0))     # local time, brand policy
-
-
-class Blocked(Exception):
-    pass
+CONSENT_FILTER = {
+    "email": ("consent.email_marketing", "granted"),
+    "advertising": ("consent.ads_sharing", "granted"),
+}
 
 
 @dataclass(frozen=True)
-class Asset:
-    asset_id: str
-    channel: str
-    copy: str
+class AudienceAsk:                 # what the marketer actually said
+    predicts: str                  # "purchase:cascade"
+    top_k: int
+    purposes: tuple[str, ...]
+    allow_sampling: bool = False
 
 
-def in_window(send_at):
-    start, end = SEND_WINDOW
-    return start <= send_at.time() <= end
+@dataclass(frozen=True)
+class AudiencePlan:                # what the planner proposes
+    score: str
+    top_k: int
+    purpose: str
+    exclude_skus: tuple[str, ...] = ()
+    proxy_for: str | None = None
+    sample_rate: float = 1.0
 
 
-def next_window_open(send_at):
-    start, _ = SEND_WINDOW
-    day = send_at if send_at.time() < start else send_at + timedelta(days=1)
-    return datetime.combine(day.date(), start)
+def validate_audience(plan, ask, catalog, today):
+    problems = []
+    card = catalog.score(plan.score)
+    if card is None:
+        return [f"no such score: {plan.score}"]
+    if (today - card.refreshed).days > 2 * card.cadence_days:
+        problems.append(f"{plan.score} is stale")
+    if card.predicts != ask.predicts and plan.proxy_for != ask.predicts:
+        problems.append(f"{plan.score} predicts {card.predicts}; "
+                        f"declare it as a proxy for {ask.predicts}")
+    if plan.top_k != ask.top_k:
+        problems.append(f"size {plan.top_k} differs from ask {ask.top_k}")
+    if plan.sample_rate < 1.0 and not ask.allow_sampling:
+        problems.append("sampling was not allowed by the ask")
+    if plan.purpose not in ask.purposes:
+        problems.append(f"purpose {plan.purpose} not in the ask")
+    return problems
 
 
-def publish(asset, audience_id, send_at, approvals, port, idem_key):
-    pending = [f for f, state in approvals.items() if state != "approved"]
-    if pending:
-        raise Blocked(f"{asset.asset_id}: waiting on {pending}")
-    if len(asset.copy) > CHANNEL_CEILING[asset.channel]:
-        raise Blocked(
-            f"{asset.asset_id}: over the {asset.channel} ceiling")
-    if not in_window(send_at):
-        send_at = next_window_open(send_at)
-    return port.schedule_send(audience_id, asset.asset_id,
-                              send_at.isoformat(), idem_key)
+def compile_query(plan):
+    field, value = CONSENT_FILTER[plan.purpose]
+    where = [(field, "=", value)]
+    where += [("purchases.sku", "not contains", s) for s in plan.exclude_skus]
+    return {"rank_by": plan.score, "order": "desc",
+            "limit": plan.top_k, "where": where}
+
+
+def check_size(expected, actual, tolerance=0.1):
+    """After the CDP runs the query: a short audience is a finding, not a
+    number to quietly accept."""
+    return abs(actual - expected) <= tolerance * expected
 
 
 if __name__ == "__main__":
-    esp = InMemoryExecution()
-    email = Asset("cascade-email-loyalty", "email",
-                  "The shell is here. A 10K/10K waterproof-breathable rating.")
-    try:
-        publish(email, "aud-001", datetime(2026, 4, 7, 10),
-                {"creative": "approved", "legal": "pending"}, esp, "k1")
-    except Blocked as err:
-        print("blocked:", err)
-    sid = publish(email, "aud-001", datetime(2026, 4, 7, 22),
-                  {"creative": "approved", "legal": "approved"}, esp, "k1")
-    print("scheduled", sid, "for", esp.sends[sid]["send_at"])
-    again = publish(email, "aud-001", datetime(2026, 4, 7, 22),
-                    {"creative": "approved", "legal": "approved"}, esp, "k1")
-    print("retry with the same key returns", again, "and", len(esp.sends),
-          "send exists")
+    today = date(2026, 4, 1)
+    ask = AudienceAsk("purchase:cascade", 10_000, ("email", "advertising"))
+    proposals = {
+        "invented score": AudiencePlan("cascade_purchase_propensity",
+                                       10_000, "email"),
+        "stale exact score": AudiencePlan("cascade_waitlist_affinity",
+                                          10_000, "email"),
+        "undeclared proxy": AudiencePlan("outerwear_propensity_v3",
+                                         10_000, "email"),
+        "silent sample": AudiencePlan("outerwear_propensity_v3", 10_000,
+                                      "email", proxy_for="purchase:cascade",
+                                      sample_rate=0.05),
+        "declared proxy": AudiencePlan("outerwear_propensity_v3", 10_000,
+                                       "advertising",
+                                       exclude_skus=("NP-CASCADE",),
+                                       proxy_for="purchase:cascade"),
+    }
+    for label, plan in proposals.items():
+        problems = validate_audience(plan, ask, NORTHPEAK_CATALOG, today)
+        print(f"{label:18} -> {problems or 'ok'}")
+    print(compile_query(proposals["declared proxy"]))
+    print("8,700 returned for an ask of 10,000 is within 10% of it:",
+          check_size(10_000, 8_700))

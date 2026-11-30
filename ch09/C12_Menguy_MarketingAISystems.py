@@ -1,79 +1,141 @@
-"""Listing 9.12 - The action gate: who signs before a step that publishes or spends.
+"""Listing 9.12 - Reflection and an ambient classifier: when to get back to a person.
 
-The gate reads the tool's effect, not the planner's opinion of the step. Steps
-below the policy's threshold run on their own. A step at or above it waits for a
-human approval, and the approval is bound to a hash of the step's exact
-arguments: if the agent changes the budget, the audience, or the send time after
-a person signed, the signature no longer matches and the step waits again. A spend
-step also has to fit the hard ceiling the policy sets, approval or not.
+On each wake the agent compares what it observes with the expectations it wrote
+into its checkpoint (reflection), and every observation becomes an event. The
+ambient classifier decides what each event deserves:
+
+- log: record it, tell nobody;
+- digest: include it in the next scheduled summary to the marketer;
+- notify: tell the owner now, with no decision needed;
+- ask: stop and wait, because only a person can unblock it.
+
+The order matters. Two hard rules run first and nothing can override them: an
+event that needs a decision is an ask, and spend running over its cap is a
+notification. Only then does a policy choose among log, digest, and notify for
+everything else: on day one, the campaign team's default route per event kind
+(digest items close to their deadline become notifications), and once there is
+enough history, a trained model (C13). A daily interruption budget then moves excess notifications to the
+digest, and a small exploration share surfaces events the policy would have held
+back, recording the probability of each decision so training can correct for
+what the policy never showed.
+
+The classifier returns (decision, propensity) and does not change any state; the
+notifier counts what was actually sent.
 """
 from __future__ import annotations
 
-import hashlib
-import json
+import random
 from dataclasses import dataclass
 
 from C01_Menguy_MarketingAISystems import Effect
-from C03_Menguy_MarketingAISystems import Task
+
+
+def reflect(expectations, observed):
+    """Return (metric, deviation 0..1) for each observation outside its range."""
+    out = []
+    for metric, (lo, hi) in expectations.items():
+        value = observed.get(metric)
+        if value is None or lo <= value <= hi:
+            continue
+        span = max(hi - lo, 1e-9)
+        gap = (lo - value) if value < lo else (value - hi)
+        out.append((metric, min(1.0, gap / span)))
+    return out
 
 
 @dataclass(frozen=True)
-class Policy:
-    approve_from: Effect = Effect.PUBLISH
-    max_budget_usd: float = 20_000
-    max_daily_cap_usd: float = 500
+class Event:
+    kind: str
+    owner: str                   # who acts on it
+    effect: Effect               # of the step the event concerns
+    usd_at_risk: float
+    deviation: float             # 0..1, from reflection
+    hours_to_deadline: float
+    hour: int = 10               # local hour the event fires
+    shared: bool = False         # shared channel, or a direct message
+    needs_decision: bool = False
 
 
-@dataclass(frozen=True)
-class Approval:
-    task_id: str
-    approver: str
-    args_hash: str
+@dataclass
+class Prefs:                     # per marketer, adjustable
+    urgent_hours: float = 12.0
+    max_notifies_per_day: int = 3
+    notify_at: float = 0.3       # model: P(acts within the hour)
+    digest_at: float = 0.15      # model: P(acts at all)
 
 
-def args_hash(task):
-    body = json.dumps([task.tool, task.args], sort_keys=True)
-    return hashlib.sha256(body.encode()).hexdigest()[:16]
+DEFAULT_ROUTE = {                # set by the campaign team; others log
+    "pacing_under": "notify",
+    "bounce_spike": "digest",
+    "approval_overdue": "digest",
+    "creative_rejected": "digest",
+    "copy_held": "digest",
+    "audience_short": "digest",
+}
 
 
-def gate_action(task, tool, approvals, policy):
-    if tool.effect == Effect.SPEND or "budget_usd" in task.args:
-        if task.args.get("budget_usd", 0) > policy.max_budget_usd:
-            return "refuse"
-        if task.args.get("daily_cap_usd", 0) > policy.max_daily_cap_usd:
-            return "refuse"
-    if tool.effect < policy.approve_from:
-        return "run"
-    signed = approvals.get(task.id)
-    if signed is None or signed.args_hash != args_hash(task):
-        return "wait"
-    return "run"
+def rule_choice(e, prefs):       # the day-one policy
+    route = DEFAULT_ROUTE.get(e.kind, "log")
+    if route == "digest" and e.hours_to_deadline <= prefs.urgent_hours:
+        return "notify"                               # close to its deadline
+    return route
+
+
+EXPLORE = {"log": [("notify", 0.02), ("digest", 0.04)],
+           "digest": [("notify", 0.03)]}
+
+
+def must_notify(e):              # the incident list, written as rules
+    if e.effect == Effect.SPEND:
+        return e.usd_at_risk > 0                      # spend over its cap
+    return e.effect == Effect.PUBLISH and (
+        e.deviation >= 0.5 or e.hours_to_deadline < 4)
+
+
+def classify(e, prefs, sent_today, model=None, rng=random,
+             hard=must_notify):
+    if e.needs_decision:
+        return "ask", 1.0                             # only a person unblocks
+    if hard(e):
+        return "notify", 1.0                          # no model, no budget
+    if model is None:
+        choice = rule_choice(e, prefs)
+    else:
+        p_now, p_any = model(e, sent_today)
+        choice = ("notify" if p_now >= prefs.notify_at else
+                  "digest" if p_any >= prefs.digest_at else "log")
+    if (choice == "notify"
+            and sent_today >= prefs.max_notifies_per_day):
+        choice = "digest"                             # budget spent
+    u, arms = rng.random(), EXPLORE.get(choice, [])
+    for up, rate in arms:
+        if u < rate:
+            return up, rate                           # explored
+        u -= rate
+    return choice, 1.0 - sum(rate for _, rate in arms)
 
 
 if __name__ == "__main__":
-    from C01_Menguy_MarketingAISystems import (CAMPAIGN_AGENT_GRANTS,
-                                               ToolRegistry, cascade_tools)
-    reg = ToolRegistry(cascade_tools(), CAMPAIGN_AGENT_GRANTS)
-    policy = Policy()
-    create = Task("t7", "create_ad_campaign",
-                  {"budget_usd": 20_000, "daily_cap_usd": 364})
-    go = Task("t8", "activate_ad_campaign", {"go_live": "2026-04-07"})
-    email = Task("t6", "schedule_email", {"send_at": "2026-04-07T10:00"})
-
-    approvals = {}
-    for t in (create, go, email):
-        print(f"{t.id} {t.tool:22} -> "
-              f"{gate_action(t, reg.get(t.tool), approvals, policy)}")
-
-    approvals["t8"] = Approval("t8", "media-lead", args_hash(go))
-    print("t8 after sign-off ->",
-          gate_action(go, reg.get(go.tool), approvals, policy))
-
-    moved = Task("t8", "activate_ad_campaign", {"go_live": "2026-04-03"})
-    print("t8 with a changed date ->",
-          gate_action(moved, reg.get(moved.tool), approvals, policy))
-
-    bigger = Task("t7", "create_ad_campaign",
-                  {"budget_usd": 35_000, "daily_cap_usd": 364})
-    print("t7 over the ceiling ->",
-          gate_action(bigger, reg.get(bigger.tool), approvals, policy))
+    expect = {"daily_spend_usd": (300, 400), "email_delivered": (9_500, 10_000),
+              "bounce_rate_pct": (0, 2)}
+    seen = {"daily_spend_usd": 502, "email_delivered": 9_712,
+            "bounce_rate_pct": 0.8}
+    print("reflection:", reflect(expect, seen))
+    prefs = Prefs()
+    rng = random.Random(7)
+    events = [
+        Event("send_completed", "crm_manager", Effect.PUBLISH, 0, 0.0, 48),
+        Event("creative_approved", "creative_lead", Effect.DRAFT, 0, 0.0, 72),
+        Event("audience_short", "campaign_manager", Effect.WRITE, 0, 0.7, 30),
+        Event("pacing_over_cap", "media_lead", Effect.SPEND, 138, 1.0, 6),
+        Event("stories_placement_unanswered", "media_lead", Effect.SPEND,
+              0, 0.0, 20, needs_decision=True),
+    ]
+    sent = 0
+    for e in events:
+        decision, propensity = classify(e, prefs, sent, rng=rng)
+        sent += decision == "notify"
+        print(f"{e.kind:30} -> {decision:7} (p={propensity:.2f})")
+    # The hard rule holds even when the interruption budget is spent.
+    print("pacing, budget spent      ->",
+          classify(events[3], prefs, sent_today=9, rng=rng)[0])

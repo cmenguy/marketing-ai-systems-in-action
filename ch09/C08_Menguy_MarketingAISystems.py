@@ -1,161 +1,92 @@
-"""Listing 9.8 - Ports the agent's tools call, and adapters that implement them.
+"""Listing 9.8 - Data discovery: the catalog the audience agent plans against.
 
-The agent's tools never call a vendor SDK directly. They call a port: a small
-interface named for the job (audiences, sends, ad campaigns), not for the vendor.
-Each vendor gets an adapter that implements the port, and the adapter is the only
-code that knows the vendor's API, its field names, and its quirks. Swapping an
-email platform or adding a second CDP is a new adapter; the tools, the plan, and
-the gates do not change.
+An audience agent cannot plan against a CDP it cannot see. The catalog gives it
+three things to read: the profile fields (with their meaning, not just their
+names), the consent fields that decide who may be used for what, and the score
+inventory, every model score the organization maintains with what it predicts,
+how fresh it is, and how much of the population it covers.
 
-Two properties every port carries: an idempotency key on each mutating call, so
-a retried request does not act twice, and an explicit undo where the platform
-allows one, which rollback reads later. The in-memory adapters below are the
-runnable stand-ins the other listings use.
+`discover` answers one question for the planner: which existing scores can rank
+customers for this need? It returns exact matches first, then category-level
+proxies flagged as proxies, each with its age and a staleness flag. The planner
+picks from that list. It never names a score the list did not contain.
 """
 from __future__ import annotations
 
-import itertools
-from typing import Protocol
+from dataclasses import dataclass
+from datetime import date
 
 
-class CDPPort(Protocol):
-    def describe(self) -> dict: ...
-    def create_audience(self, name, query, idem_key) -> str: ...
-    def audience_size(self, audience_id) -> int: ...
-    def delete_audience(self, audience_id) -> bool: ...
+@dataclass(frozen=True)
+class FieldCard:
+    path: str
+    type: str
+    meaning: str
 
 
-class ExecutionPort(Protocol):
-    def schedule_send(self, audience_id, asset_id, send_at,
-                      idem_key) -> str: ...
-    def cancel_send(self, send_id) -> bool: ...   # False once sent
+@dataclass(frozen=True)
+class ScoreCard:
+    name: str
+    predicts: str            # "purchase:outerwear", "purchase:cascade", ...
+    refreshed: date
+    cadence_days: int
+    coverage: float          # share of profiles that carry the score
+    owner: str
 
 
-class AdsPort(Protocol):
-    def create_campaign(self, audience_id, creative_ids, budget_usd,
-                        daily_cap_usd, idem_key) -> str: ...  # paused
-    def set_status(self, campaign_id, status) -> bool: ...
-    def spend_to_date(self, campaign_id) -> float: ...
+@dataclass(frozen=True)
+class Catalog:
+    fields: tuple[FieldCard, ...]
+    scores: tuple[ScoreCard, ...]
+
+    def score(self, name):
+        return next((s for s in self.scores if s.name == name), None)
 
 
-class _Idempotent:
-    """Shared by the stand-in adapters: a repeated key returns the first id."""
-
-    def __init__(self, prefix):
-        self._seen, self._ids = {}, itertools.count(1)
-        self._prefix = prefix
-
-    def _once(self, key):
-        if key not in self._seen:
-            self._seen[key] = f"{self._prefix}-{next(self._ids):03d}"
-            return self._seen[key], True
-        return self._seen[key], False
-
-
-class InMemoryCDP(_Idempotent):
-    def __init__(self, sizes=None):
-        super().__init__("aud")
-        self.audiences, self._sizes = {}, sizes or {}
-
-    def describe(self):
-        return {"vendor": "in-memory", "entities": ["profile"]}
-
-    def create_audience(self, name, query, idem_key):
-        aid, new = self._once(idem_key)
-        if new:
-            self.audiences[aid] = {"name": name, "query": query}
-        return aid
-
-    def audience_size(self, audience_id):
-        q = self.audiences[audience_id]["query"]
-        return self._sizes.get(audience_id, q.get("limit", 0))
-
-    def delete_audience(self, audience_id):
-        return self.audiences.pop(audience_id, None) is not None
+def discover(catalog, need, product_category, today):
+    """Scores that can rank customers for `need`, best evidence first."""
+    out = []
+    for s in catalog.scores:
+        exact = s.predicts == need
+        proxy = s.predicts == f"purchase:{product_category}"
+        if not (exact or proxy):
+            continue
+        age = (today - s.refreshed).days
+        out.append({"score": s.name, "predicts": s.predicts,
+                    "proxy": not exact, "age_days": age,
+                    "stale": age > 2 * s.cadence_days,
+                    "coverage": s.coverage})
+    return sorted(out, key=lambda c: (c["stale"], c["proxy"], c["age_days"]))
 
 
-class InMemoryExecution(_Idempotent):
-    def __init__(self):
-        super().__init__("send")
-        self.sends = {}
-
-    def schedule_send(self, audience_id, asset_id, send_at, idem_key):
-        sid, new = self._once(idem_key)
-        if new:
-            self.sends[sid] = {"audience": audience_id, "asset": asset_id,
-                               "send_at": send_at, "state": "scheduled"}
-        return sid
-
-    def mark_sent(self, send_id):              # the platform's clock fires
-        self.sends[send_id]["state"] = "sent"
-
-    def cancel_send(self, send_id):
-        send = self.sends[send_id]
-        if send["state"] == "sent":
-            return False                       # nothing can unsend it
-        send["state"] = "cancelled"
-        return True
-
-
-class InMemoryAds(_Idempotent):
-    def __init__(self):
-        super().__init__("cmp")
-        self.campaigns = {}
-
-    def create_campaign(self, audience_id, creative_ids, budget_usd,
-                        daily_cap_usd, idem_key):
-        cid, new = self._once(idem_key)
-        if new:
-            self.campaigns[cid] = {"audience": audience_id,
-                                   "creatives": list(creative_ids),
-                                   "budget": budget_usd,
-                                   "daily_cap": daily_cap_usd,
-                                   "status": "paused", "spent": 0.0}
-        return cid
-
-    def set_status(self, campaign_id, status):
-        self.campaigns[campaign_id]["status"] = status
-        return True
-
-    def spend_to_date(self, campaign_id):
-        return self.campaigns[campaign_id]["spent"]
-
-
-class VendorEmailAdapter:
-    """Shape of a real adapter: translate the port call into the vendor's
-    request and map its response back. Illustrative; `client` is whatever HTTP
-    or SDK client the vendor ships, and the endpoint names are placeholders."""
-
-    def __init__(self, client):
-        self.client = client
-
-    def schedule_send(self, audience_id, asset_id, send_at, idem_key):
-        headers = {"Idempotency-Key": idem_key}
-        resp = self.client.post(
-            "/campaigns/schedule",
-            json={"segment_id": audience_id, "template_id": asset_id,
-                  "send_at": send_at},
-            headers=headers)
-        return resp["schedule_id"]
-
-    def cancel_send(self, send_id):
-        resp = self.client.post(f"/campaigns/schedule/{send_id}/cancel")
-        return resp.get("cancelled", False)
+NORTHPEAK_CATALOG = Catalog(
+    fields=(
+        FieldCard("profile.segment", "enum",
+                  "loyalty | lapsed_12mo | prospect, from purchase recency"),
+        FieldCard("profile.region", "enum", "market the profile lives in"),
+        FieldCard("purchases.sku", "string[]", "SKUs bought, all time"),
+        FieldCard("consent.email_marketing", "enum",
+                  "granted | denied | unknown; required to email"),
+        FieldCard("consent.ads_sharing", "enum",
+                  "granted | opted_out; opted_out excludes from ad audiences"),
+    ),
+    scores=(
+        ScoreCard("outerwear_propensity_v3", "purchase:outerwear",
+                  date(2026, 3, 30), 7, 0.91, "data-science"),
+        ScoreCard("email_engagement_v2", "engage:email",
+                  date(2026, 3, 31), 7, 0.88, "crm"),
+        ScoreCard("churn_risk_v1", "churn:any",
+                  date(2026, 3, 1), 30, 0.95, "data-science"),
+        ScoreCard("cascade_waitlist_affinity", "purchase:cascade",
+                  date(2025, 11, 12), 7, 0.04, "growth"),
+    ),
+)
 
 
 if __name__ == "__main__":
-    cdp, esp, ads = InMemoryCDP(), InMemoryExecution(), InMemoryAds()
-    aud = cdp.create_audience("cascade-spring-top10k",
-                              {"rank_by": "outerwear_propensity_v3",
-                               "limit": 10_000}, idem_key="k1")
-    again = cdp.create_audience("cascade-spring-top10k", {}, idem_key="k1")
-    print("same key, same audience:", aud == again, aud)
-    send = esp.schedule_send(aud, "cascade-email-loyalty", "2026-04-07T10:00",
-                             idem_key="k2")
-    print("cancel before the send:", esp.cancel_send(send))
-    send2 = esp.schedule_send(aud, "cascade-email-lapsed", "2026-04-07T10:00",
-                              idem_key="k3")
-    esp.mark_sent(send2)
-    print("cancel after the send:", esp.cancel_send(send2))
-    cmp_id = ads.create_campaign(aud, ["feed-4x5"], 20_000, 364, "k4")
-    print("ad campaign created as:", ads.campaigns[cmp_id]["status"])
+    today = date(2026, 4, 1)
+    for c in discover(NORTHPEAK_CATALOG, "purchase:cascade", "outerwear",
+                      today):
+        print(f"{c['score']:26} proxy={c['proxy']!s:5} "
+              f"age={c['age_days']:3}d stale={c['stale']!s:5} "
+              f"coverage={c['coverage']:.0%}")
