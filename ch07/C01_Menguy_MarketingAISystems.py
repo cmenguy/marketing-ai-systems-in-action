@@ -84,10 +84,10 @@ def build_profile(user_id: str, events: list[Event], today: date) -> ProfileCard
     last = max((e.ts for e in orders), default=None)
     first = min((e.ts for e in events), default=today)
     recency = (today - last).days if last else None
-    cats = Counter(
+    categories = Counter(
         e.category for e in events
         if e.category and e.category not in SENSITIVE_CATEGORIES)
-    lean = cats.most_common(3) if len(events) >= MIN_EVENTS else []
+    lean = categories.most_common(3) if len(events) >= MIN_EVENTS else []
     return ProfileCard(
         user_id=user_id,
         tenure_days=(today - first).days,
