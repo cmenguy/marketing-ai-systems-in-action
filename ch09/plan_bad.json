@@ -1,0 +1,99 @@
+{
+  "tasks": [
+    {
+      "id": "t1",
+      "tool": "discover_data",
+      "args": {
+        "need": "purchase:cascade"
+      },
+      "why": "Find a score that ranks customers for this product."
+    },
+    {
+      "id": "t2",
+      "tool": "build_audience",
+      "after": [
+        "t1"
+      ],
+      "args": {
+        "top_k": 10000,
+        "purposes": [
+          "email",
+          "advertising"
+        ]
+      },
+      "why": "The brief asks for the 10,000 most likely buyers."
+    },
+    {
+      "id": "t3",
+      "tool": "generate_copy",
+      "after": [
+        "t2"
+      ],
+      "args": {
+        "segments": [
+          "loyalty",
+          "lapsed_12mo",
+          "prospect"
+        ],
+        "channels": [
+          "email",
+          "instagram"
+        ]
+      },
+      "why": "Copy for each segment present in the audience."
+    },
+    {
+      "id": "t4",
+      "tool": "generate_visuals",
+      "args": {
+        "placements": [
+          "email_hero",
+          "feed_4x5"
+        ]
+      },
+      "why": "Hero for email and a feed creative for paid social."
+    },
+    {
+      "id": "t5",
+      "tool": "request_approvals",
+      "after": [
+        "t3",
+        "t4"
+      ],
+      "args": {},
+      "why": "Every asset clears its required flows."
+    },
+    {
+      "id": "t6",
+      "tool": "schedule_email",
+      "after": [
+        "t5"
+      ],
+      "args": {
+        "send_at": "2026-04-07T10:00"
+      },
+      "why": "Launch day, mid-morning local time."
+    },
+    {
+      "id": "t7",
+      "tool": "create_ad_campaign",
+      "after": [
+        "t5"
+      ],
+      "args": {
+        "budget_usd": 20000,
+        "daily_cap_usd": 600
+      },
+      "why": "Full budget across 55 days, created paused."
+    },
+    {
+      "id": "t8",
+      "tool": "activate_ad_campaign",
+      "after": [],
+      "args": {
+        "go_live": "2026-04-07"
+      },
+      "why": "Spend starts on launch day."
+    }
+  ]
+}

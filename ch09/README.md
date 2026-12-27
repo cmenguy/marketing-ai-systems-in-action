@@ -24,6 +24,8 @@ example.
 | `C04_...py` | 9.4 | `RunLog` and `run_step`: a record before and after each tool call, keyed by `idem_key(run, task)`, so a resumed or retried run never repeats a completed side effect. Each record names the agent that proposed the step. |
 | `C05_...py` | 9.5 | Long-running memory: `Checkpoint` (goal, decisions, open questions, expectations, ids), `resume_context` (priority-ordered rebuild under a token budget), and `compact`. |
 | `skills/campaign-launch/` | 9.6 | A real skill: `SKILL.md` (frontmatter + instructions), `scripts/preflight.py` (a deterministic check the planner runs on its own plan), and `reference/send-windows.md` (loaded only when needed). `skills/audience-build/` is a second skill so `skill_loader.py` has a choice to make. |
+| `C06_...py` | 9.6 | Runs the skill in listing 9.6: loads `SKILL.md` through `skill_loader.py`, then runs its preflight script on `plan.json` (passes) and `plan_bad.json` (four problems). |
+| `plan.json`, `plan_bad.json` | example data | The Cascade plan as JSON, and a broken copy with a $600 daily cap and an activation step that waits on nothing. |
 | `C07_...py` | 9.7 | Ports (`CDPPort`, `ExecutionPort`, `AdsPort`) and runnable in-memory adapters with idempotent creates and explicit undo; `VendorEmailAdapter` shows the shape of a real one (the book prints only the ports). |
 | `C08_...py` | 9.8 | The data catalog (`FieldCard`, `ScoreCard`, `Catalog`) and `discover`: the scores that can rank customers for a need, exact matches and declared proxies, with age and staleness. |
 | `C09_...py` | 9.9 | `AudienceAsk` / `AudiencePlan`, `validate_audience`, `compile_query` (consent filter by purpose), and `check_size`. |
@@ -37,7 +39,7 @@ example.
 | `generate_copy_tool.py` | helper | `make_generate_copy`, described but not listed in the text: asset generation as a tool over the copy pipeline. The agent gets ids, flows, and hold reasons back, never the copy. |
 | `publish_step.py` | helper | `publish`, described but not listed in the text: re-checks approvals, the channel ceiling, and the send window, then schedules through the port with the step's idempotency key. |
 
-Listing 9.6 is a skill folder rather than a Python file, so there is no `C06_...py`. `skill_loader.py`, `delegation.py`, `generate_copy_tool.py`, and `publish_step.py` are runnable helpers for code the chapter describes in prose without printing it.
+Listing 9.6 is a markdown file, `skills/campaign-launch/SKILL.md`; `C06_...py` loads and runs it. `skill_loader.py`, `delegation.py`, `generate_copy_tool.py`, and `publish_step.py` are runnable helpers for code the chapter describes in prose without printing it.
 
 ## Setup
 
@@ -60,7 +62,9 @@ python3 C02_Menguy_MarketingAISystems.py   # the planner's prompt, its plan, a q
 python3 C03_Menguy_MarketingAISystems.py   # the Cascade plan, a rejected one, a retry
 python3 C04_Menguy_MarketingAISystems.py   # crash mid-run, resume, no double send
 python3 C05_Menguy_MarketingAISystems.py   # resume context on day twelve
-python3 skills/campaign-launch/scripts/preflight.py plan.json  # check a plan
+python3 C06_Menguy_MarketingAISystems.py   # the launch skill, preflight on both plans
+python3 skills/campaign-launch/scripts/preflight.py plan.json      # passes
+python3 skills/campaign-launch/scripts/preflight.py plan_bad.json  # lists four problems, exits 1
 python3 skill_loader.py                    # skills: advertise, activate, refuse
 python3 delegation.py                      # delegation: merge, ask, reject remote
 python3 C07_Menguy_MarketingAISystems.py   # idempotent adapters, cancel before/after send
